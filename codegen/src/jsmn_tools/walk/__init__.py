@@ -1,3 +1,4 @@
+from .adjacent import inline_refs, rebase_refs
 from .dangling import Dangling, dangling
 from .diff import (
     Diff,
@@ -28,11 +29,13 @@ __all__ = [
     "dangling",
     "diff",
     "extra",
+    "inline_refs",
     "join",
     "merge",
     "missing",
     "missmatch",
     "normalize",
     "prefixer",
+    "rebase_refs",
     "walk",
 ]

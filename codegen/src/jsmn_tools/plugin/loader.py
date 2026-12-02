@@ -8,6 +8,12 @@ creates per run and hands to the plugin hooks, and the loader records each
 file with the run's ``Recorder`` before opening it. The loader is the only
 door to the file system a plugin needs, so the recorder's ``inputs`` are
 complete by construction and the CLI can hand them to CMake as a depfile.
+
+The loader also remembers where each spec was found. A spec names the files
+beside it with relative ``$ref``s, and once it is loaded only its ``$id`` is
+left, which under a scheme of its own (``zephyr://...``) says nothing about
+a directory. ``origins`` is that memory and nothing more: ``absolute_refs``
+and ``retriever`` below are what use it, for a registry that is followed.
 """
 
 from __future__ import annotations
@@ -16,18 +22,22 @@ import importlib.util
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from jinja2 import Environment
 from referencing import Registry, Resource
+from referencing.exceptions import NoSuchResource
 from referencing.jsonschema import DRAFT202012
 from ruamel.yaml import YAML
 
 from jsmn_tools.jsmn import bundle_codegen, extend_codegen
+from jsmn_tools.node import Behavior
 from jsmn_tools.spec import parse_draft
-from jsmn_tools.walk import prefixer
+from jsmn_tools.walk import prefixer, rebase_refs
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
     from os import PathLike
 
 RE_CONFIG = re.compile(r"^\.?(jsmnTools|JsmnTools|jsmn-tools).py$")
@@ -115,6 +125,9 @@ class Loader:
     ``--env KEY=VALUE`` dict (plus the build's Kconfig under Zephyr). Nothing
     else belongs here; a helper that neither reads nor parameterizes a run
     is somebody else's.
+
+    ``origins`` maps the ``$id`` of every spec ``load_resource`` returned to
+    the file it came from.
     """
 
     def __init__(
@@ -124,6 +137,7 @@ class Loader:
     ) -> None:
         self.config: dict[str, str] = dict(config or {})
         self.recorder: Recorder = recorder or Recorder()
+        self.origins: dict[str, Path] = {}
 
     def read_text(self, path: str | PathLike[str]) -> str:
         return self.recorder.record(path).read_text(encoding="utf-8")
@@ -132,13 +146,24 @@ class Loader:
         return yaml.load(self.recorder.record(path))
 
     def load_resource(
-        self, path: str | PathLike[str], *, prefix: str | None = None
+        self,
+        path: str | PathLike[str],
+        *,
+        id: str | None = None,
+        prefix: str | None = None,
     ) -> Resource:
-        """Load a spec as a Resource; stamp a file:// $id when it has none."""
+        """Load a spec as a Resource and remember where it was found.
+
+        The spec is given *id* as its ``$id``; without one it keeps its own,
+        or is stamped with its file:// URI when it has none.
+        """
         p = self.recorder.record(path)
         spec = yaml.load(p)
-        if "$id" not in spec:
+        if id:
+            spec["$id"] = id
+        elif "$id" not in spec:
             spec["$id"] = p.resolve().as_uri()
+        self.origins[spec["$id"]] = p.resolve()
         if prefix and (draft := parse_draft(spec)):
             spec = prefixer(spec, draft=draft, prefix=prefix)
         return Resource.from_contents(spec, default_specification=DRAFT202012)
@@ -164,6 +189,66 @@ class Loader:
 
 def _escape(path: Path) -> str:
     return str(path).replace("\\", "/").replace(" ", "\\ ")
+
+
+def absolute_refs(
+    resources: Iterable[Resource], origins: Mapping[str, Path]
+) -> list[Resource]:
+    """Give the relative ``$ref``s of *resources* an absolute target.
+
+    A registry cannot follow ``./types.yaml#/x`` out of a spec whose ``$id``
+    is ``zephyr://...``: the path does not join onto that scheme, and the
+    spec's directory is not in the ``$id``. *origins* (``$id`` to file, a
+    loader's ``origins``) supplies the directory. A ref to a file that is
+    itself in *origins* becomes a ref to that spec's ``$id``, so the two
+    stay one document; any other becomes a file:// URI, for ``retriever``.
+
+    Nothing is read. A resource that is not in *origins* is returned as it
+    is, and so is a ref in data.
+    """
+    ids = {path: id for id, path in origins.items()}
+    return [_absolute_refs(r, origins, ids) for r in resources]
+
+
+def _absolute_refs(
+    resource: Resource, origins: Mapping[str, Path], ids: Mapping[Path, str]
+) -> Resource:
+    spec = resource.contents
+    origin = origins.get(spec.get("$id", ""))
+    draft = parse_draft(spec)
+    if not origin or not draft:
+        return resource
+
+    def rebase(raw: str) -> str:
+        rel, sep, fragment = raw.partition("#")
+        target = (origin.parent / rel).resolve()
+        return f"{ids.get(target) or target.as_uri()}{sep}{fragment}"
+
+    rebased = rebase_refs(spec, (draft, Behavior()), rebase)
+    return Resource.from_contents(rebased, default_specification=DRAFT202012)
+
+
+def retriever(loader: Loader) -> Callable[[str], Resource]:
+    """A Registry's ``retrieve`` that loads the files no one declared.
+
+    A registry calls it when a ref is followed to a document it does not
+    hold. Only file:// URIs are answered, which is what ``absolute_refs``
+    makes of a ref to an undeclared file. The file is read through
+    *loader*, so it is recorded like any other input, and its own relative
+    refs are made absolute in turn.
+    """
+
+    def retrieve(uri: str) -> Resource:
+        parts = urlsplit(uri)
+        if parts.scheme != "file":
+            raise NoSuchResource(ref=uri)
+        path = Path(url2pathname(parts.path))
+        if not path.is_file():
+            raise NoSuchResource(ref=uri)
+        resource = loader.load_resource(path)
+        return absolute_refs([resource], loader.origins)[0]
+
+    return retrieve
 
 
 def render(

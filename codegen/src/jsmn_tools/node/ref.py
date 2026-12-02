@@ -13,7 +13,7 @@ class Ref:
 
     @property
     def is_relative(self) -> bool:
-        return self.raw.startswith("./")
+        return self.raw.startswith(("./", "../"))
 
     @property
     def fragment(self) -> str | None:

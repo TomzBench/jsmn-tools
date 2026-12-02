@@ -74,7 +74,8 @@ them out as a depfile.
 | `loader.config` | `dict[str, str]` assembled from `--env KEY=VALUE` flags. The escape hatch for parameterizing a plugin at invocation time — file paths, feature toggles, build metadata — without changing the plugin source. |
 | `loader.read_text(path)` | Read a text file. What is in the file, nothing more. |
 | `loader.read_yaml(path)` | Load a YAML document as plain data. |
-| `loader.load_resource(path, *, prefix=None)` | Build a `Resource` from a spec: a `file://` `$id` is stamped when the spec has none, and `prefix` is applied. |
+| `loader.load_resource(path, *, id=None, prefix=None)` | Build a `Resource` from a spec: it is given `id` as its `$id`, or a `file://` `$id` is stamped when the spec has none, and `prefix` is applied. Where the spec was found is remembered. |
+| `loader.origins` | `dict[str, Path]`: the file of every spec `load_resource` returned, by `$id`. |
 | `loader.recorder.record(path)` | Note a file that something else read on your behalf (a library, a subprocess) so it still counts as an input. |
 | `loader.recorder.inputs` | Everything recorded so far, absolute and sorted. |
 
@@ -88,6 +89,59 @@ $ jsmn render --plugin . --env project_name=sensor-kit --env build=release ...
 Read through the loader rather than `open()` or `yaml.load()`: a file read
 any other way is invisible to the depfile, and an edit to it will not
 re-run the render.
+
+### Files beside a spec
+
+A spec can name a file by where the spec itself is:
+
+```yaml
+paths:
+  /port:
+    get:
+      description: { $ref: ./docs/port.md }
+      responses:
+        "200":
+          content:
+            application/json:
+              example: { $ref: ./docs/port.example.yaml }
+              schema: { $ref: "./types.yaml#/components/schemas/port" }
+```
+
+The path is relative to the spec's file, not to its `$id` and not to the
+working directory. This works for a spec loaded under a scheme of its own
+(`zephyr://...`) because the loader remembers where it read each spec
+(`loader.origins`). The CLI does the rest once every spec of the run is
+loaded, and a plugin does nothing for it beyond loading its specs with
+`load_resource` (or `load_zephyr_resource`).
+
+The two kinds of command treat these refs differently, and neither
+treatment lives in the loader. Code generation follows refs through a
+registry, so it gives each relative ref an absolute target and loads
+undeclared files when a ref is followed. `jsmn bundle` writes a document
+that is read somewhere else, so it replaces a ref to a whole file with
+what is in the file.
+
+| Ref | `jsmn generate`, `render`, `types` | `jsmn bundle` |
+|-----|-------------------------------------|---------------|
+| `./file#/pointer` into a spec of the run | Becomes a ref to that spec's `$id`. | The same, and so a local `#/pointer` in the joined document. |
+| `./file#/pointer` into a file nothing declared | The file is loaded when the ref is followed. It is an input in the depfile. Only what the ref points at is used: the file's own declarations are not generated. | Left as written, and reported as dangling. The file is not joined. |
+| `./file`, a whole file, where a schema is expected | Loaded when followed, as above. | Replaced by what is in the file. |
+| `./file`, a whole file, in `description`, `example` and other data | Left alone. Prose is not an input of the generated code, so editing it does not rebuild. | Replaced by what is in the file: data for `.yaml`, `.yml` and `.json`, text for anything else. |
+
+A ref with a fragment inside data (`default`, `x-*`) is not a reference
+and is never touched. A whole-file ref to a file that does not exist stops
+`jsmn bundle` with an error.
+
+A plugin that builds its own `Registry` gets the code generation
+behaviour from two functions of `jsmn_tools.plugin.loader`:
+
+```python
+resources = absolute_refs(resources, loader.origins)
+registry = resources @ Registry(retrieve=retriever(loader))
+```
+
+`absolute_refs` reads nothing: it is a pure rewrite of the refs from the
+`$id`-to-file mapping it is given.
 
 ### Depfile
 

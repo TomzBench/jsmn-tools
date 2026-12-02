@@ -10,14 +10,16 @@ jsmn bundle [specs...] [--plugin PATH] [--env K=V...] --out-dir DIR
             [--conflicts warn|error] [--conflict-lines N]
     - CLI specs: loader.load_resource(path) auto-assigns file:// $id
     - Plugin: plugin.collect(loader)
-    - Both: one list, split by draft, each draft normalized and joined once
+    - Both: one list, whole-file refs replaced by the file, split by draft,
+      each draft normalized and joined once
     - Write to out-dir: openapi.yaml, asyncapi.yaml
 
 jsmn render [specs...] [--plugin PATH] [--env K=V...] [--global K=V...]
             [--template SRC OUT...] [--prefix PREFIX] [--depfile FILE]
     - CLI specs: loader.load_resource(path) auto-assigns file:// $id -> Registry
     - Plugin: plugin.collect(loader) -> Registry
-    - Both: CLI resources @ plugin registry (combined)
+    - Both: one list, relative refs made absolute, into one Registry that
+      loads undeclared files when a ref is followed
     - Plugin jinja: plugin.jinja(loader) -> Environment (optional)
     - bundle_codegen(registry) -> flatten + codegen pipeline -> render templates
 """
@@ -41,7 +43,13 @@ from jsmn_tools.jsmn.prepare import (
 )
 from jsmn_tools.lang import python, typescript
 from jsmn_tools.node import Behavior
-from jsmn_tools.plugin.loader import Loader, Plugin, Recorder
+from jsmn_tools.plugin.loader import (
+    Loader,
+    Plugin,
+    Recorder,
+    absolute_refs,
+    retriever,
+)
 from jsmn_tools.reporter import report_conflicts, report_dangling
 from jsmn_tools.spec import (
     ASYNCAPI_3_0,
@@ -51,10 +59,12 @@ from jsmn_tools.spec import (
     ConflictRules,
     split_draft,
 )
-from jsmn_tools.walk import join, normalize
+from jsmn_tools.walk import inline_refs, join, normalize
 
 JSMN_RUNTIME_DIR = files("jsmn_tools").joinpath("jsmn", "runtime")
 RUNTIME_FILES = ("runtime.c", "runtime.h", "jsmn.h")
+# A whole-file ref to one of these is inlined as data; any other as text.
+DATA_SUFFIXES = frozenset({".yaml", ".yml", ".json"})
 
 
 def _die(fmt: str, *args: object) -> NoReturn:
@@ -103,6 +113,32 @@ def _collect_resources(
     return resources
 
 
+def _registry(resources: list[Resource], loader: Loader) -> Registry[Any]:
+    """The registry code is generated from: refs between files followed."""
+    linked = absolute_refs(resources, loader.origins)
+    return linked @ Registry(retrieve=retriever(loader))
+
+
+def _inline(spec: Any, origin: Path | None) -> Any:
+    """Replace the whole-file refs of a spec read from *origin*.
+
+    A joined document is written somewhere else and must not point back at
+    the files beside its inputs. A spec with no known file is left alone.
+    """
+    if origin is None:
+        return spec
+
+    def read(raw: str) -> Any:
+        target = (origin.parent / raw).resolve()
+        if not target.is_file():
+            _die("%s: $ref %s: no file %s", origin, raw, target)
+        if target.suffix in DATA_SUFFIXES:
+            return YAML(typ="safe").load(target)
+        return target.read_text(encoding="utf-8")
+
+    return inline_refs(spec, read)
+
+
 def _join(
     specs: list[Any],
     draft: Any,
@@ -133,7 +169,7 @@ def _build_jinja_environment(
         loader=loader,
         plugin=plugin,
     )
-    registry = resources @ Registry()
+    registry = _registry(resources, loader)
 
     jinja_hook = getattr(plugin, "jinja", None) if plugin else None
     jinja_env = jinja_hook(loader) if jinja_hook else None
@@ -174,7 +210,11 @@ def _cmd_bundle(args: argparse.Namespace) -> None:
     if not resources:
         _die("no specs provided (pass spec files or --plugin)")
 
-    (openapi, asyncapi, other) = split_draft(*[r.contents for r in resources])
+    contents = [
+        _inline(r.contents, loader.origins.get(r.contents.get("$id", "")))
+        for r in resources
+    ]
+    (openapi, asyncapi, other) = split_draft(*contents)
     outputs: dict[str, Any] = {}
     failed = False
     for name, draft, rules, specs in (
@@ -258,7 +298,7 @@ def _cmd_types(args: argparse.Namespace) -> None:
         loader=loader,
         plugin=plugin,
     )
-    registry = resources @ Registry()
+    registry = _registry(resources, loader)
     result = flatten_registry(registry)
     for err in result.errors:
         print(f"warning: {err}", file=sys.stderr)

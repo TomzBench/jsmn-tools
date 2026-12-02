@@ -17,15 +17,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from jinja2 import Environment
-from referencing import Resource
-from referencing.jsonschema import DRAFT202012
 
 from jsmn_tools.jsmn import join_jinja
 from jsmn_tools.node import ObjectNode, SchemeURI
-from jsmn_tools.spec import parse_draft
-from jsmn_tools.walk import prefixer
 
 if TYPE_CHECKING:
+    from referencing import Resource
+
     from jsmn_tools.plugin.loader import Loader, Plugin
 
 type Specs[T] = dict[ObjectNode | None, list[T]]
@@ -45,10 +43,12 @@ def _require_west():
 
 
 def parse_autoconfig(loader: Loader, build_dir: Path) -> dict[str, str]:
-    """Read the build's Kconfig from autoconf.h as a {CONFIG_X: value} dict."""
-    build_dir = Path(build_dir)
-    if not build_dir.is_absolute():
-        raise ValueError("build dir must be absolute path")
+    """Read the build's Kconfig from autoconf.h as a {CONFIG_X: value} dict.
+
+    A relative *build_dir* is taken from the current directory, as a shell
+    would take it.
+    """
+    build_dir = Path(build_dir).absolute()
     autoconf = build_dir / "zephyr/include/generated/zephyr/autoconf.h"
     config = dict(RE_AUTOCONF.findall(loader.read_text(autoconf)))
     config["CMAKE_BINARY_DIR"] = build_dir
@@ -76,15 +76,11 @@ def load_zephyr_resource(
     prefix: str | None = None,
 ) -> Resource:
     """Load a module's spec under the zephyr://<module>/<name>/v<ver> $id."""
-    spec = loader.read_yaml(path)
     # NOTE: $id is used by join() for conflict labels (spec identification),
     # not for registry resolution. Normalize rewrites $ref values by pattern
     # matching the scheme, independent of $id.
     uri = SchemeURI("zephyr", module, name, ver)
-    spec["$id"] = str(uri)
-    if prefix and (draft := parse_draft(spec)):
-        spec = prefixer(spec, draft=draft, prefix=prefix)
-    return Resource.from_contents(spec, DRAFT202012)
+    return loader.load_resource(path, id=str(uri), prefix=prefix)
 
 
 class ZephyrWorkspace:

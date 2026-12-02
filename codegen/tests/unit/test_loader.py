@@ -3,8 +3,6 @@
 import sys
 from pathlib import Path
 
-import pytest
-
 from jsmn_tools import cli
 from jsmn_tools.plugin.loader import Loader, Recorder
 from jsmn_tools.plugin.zephyr import load_zephyr_resource, parse_autoconfig
@@ -71,7 +69,7 @@ def test_loader_reads_record(tmp_path: Path) -> None:
     assert loader.recorder.inputs == [plugin, side, spec]
 
 
-def test_zephyr_helpers_record(tmp_path: Path) -> None:
+def test_zephyr_helpers_record(tmp_path: Path, monkeypatch) -> None:
     loader = Loader()
     spec = FIXTURE / "sdk" / "schemas" / "common.openapi.yaml"
     res = load_zephyr_resource(loader, spec, "sdk", "common", 0)
@@ -86,8 +84,11 @@ def test_zephyr_helpers_record(tmp_path: Path) -> None:
     assert config["CMAKE_BINARY_DIR"] == tmp_path
     assert loader.recorder.inputs == sorted([autoconf, spec])
 
-    with pytest.raises(ValueError):
-        parse_autoconfig(loader, Path("relative"))
+    # a relative build dir is taken from the current directory
+    monkeypatch.chdir(tmp_path.parent)
+    relative = parse_autoconfig(loader, Path(tmp_path.name))
+    assert relative == config
+    assert relative["CMAKE_BINARY_DIR"].is_absolute()
 
 
 def test_cli_render_depfile(tmp_path: Path, monkeypatch) -> None:
